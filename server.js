@@ -281,6 +281,37 @@ async function forwardToService(row, text) {
   }
 }
 
+/**
+ * お店がこのトークに送った写真を、LINEから取り出してKeiroへ回す（新作の写真を自動応答に付けるため）。
+ * @returns {Promise<{replyText:string}|null>} 回せなければ null
+ */
+async function forwardImageToService(row, messageId) {
+  if (!KEIRO_INBOUND_URL) return null;
+  let services = [];
+  try { services = JSON.parse(row.services || '[]'); } catch { services = []; }
+  if (!services.some((sv) => String(sv.name || '').toLowerCase().includes('keiro'))) return null;
+  try {
+    const img = await fetch(`https://api-data.line.me/v2/bot/message/${encodeURIComponent(messageId)}/content`, {
+      headers: { Authorization: 'Bearer ' + LINE_TOKEN },
+    });
+    if (!img.ok) { console.error('image content failed', img.status); return null; }
+    const ct = (img.headers.get('content-type') || 'image/jpeg').split(';')[0];
+    const buf = Buffer.from(await img.arrayBuffer());
+    if (buf.length > 10 * 1024 * 1024) return { replyText: '写真が大きすぎて受け取れませんでした。10MBより小さい写真でお送りください。' };
+    const res = await fetch(KEIRO_INBOUND_URL.replace(/\/inbound$/, '/inbound-image'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + NOTIFY_API_KEY },
+      body: JSON.stringify({ code: row.code, contentType: ct, imageBase64: buf.toString('base64') }),
+    });
+    if (!res.ok) { console.error('image forward failed', res.status); return null; }
+    const j = await res.json().catch(() => null);
+    return j && j.replyText ? { replyText: j.replyText } : null;
+  } catch (e) {
+    console.error('image forward error', e.message);
+    return null;
+  }
+}
+
 async function handleEvent(ev) {
   const userId = ev.source && ev.source.userId;
   if (!userId) return;
@@ -296,6 +327,15 @@ async function handleEvent(ev) {
     db.prepare('UPDATE recipients SET line_user_id = NULL, linked_at = NULL WHERE line_user_id = ?').run(userId);
     if (OWNER_ID) await push(OWNER_ID, 'お知らせ用LINEがブロック（または友だち解除）されました。\nuserId: ' + userId);
     return;
+  }
+  // 連携済みのKeiroのお店が送った写真（新作の写真）は、Keiroへ回して返事の文面をもらう
+  if (ev.type === 'message' && ev.message && ev.message.type === 'image') {
+    const linked = db.prepare('SELECT * FROM recipients WHERE line_user_id = ?').get(userId);
+    if (!linked) return;
+    const fwd = await forwardImageToService(linked, ev.message.id);
+    if (fwd) return reply(ev.replyToken, fwd.replyText);
+    if (OWNER_ID) await push(OWNER_ID, `お客様から写真が届きました。\n${linked.shop_name}（${linked.code}）\nLINE公式アカウントのチャットで確認してください。`);
+    return reply(ev.replyToken, `${linked.shop_name} 様\n\n写真を受け取りました。担当へお伝えしました。`);
   }
   if (ev.type !== 'message' || !ev.message || ev.message.type !== 'text') return;
 
