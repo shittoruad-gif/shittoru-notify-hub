@@ -102,7 +102,14 @@ const json = (res, code, obj) => {
   res.end(JSON.stringify(obj));
 };
 const html = (res, code, body) => {
-  res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.writeHead(code, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    // 運営画面などを他サイトの枠に埋め込まれて押させられるのを防ぐ
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  });
   res.end(body);
 };
 const esc = (s) =>
@@ -152,6 +159,58 @@ const push = (to, text) =>
   lineApi('/v2/bot/message/push', 'POST', { to, messages: [{ type: 'text', text: String(text).slice(0, 4900) }] });
 const reply = (replyToken, text) =>
   lineApi('/v2/bot/message/reply', 'POST', { replyToken, messages: [{ type: 'text', text: String(text).slice(0, 4900) }] });
+
+/** 長さが違っても例外を出さず、時間差で中身が漏れない比較 */
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+/**
+ * 本文を読む。上限を超えたら打ち切る（巨大な本文でメモリを食い潰されないように）。
+ * 文字列に足していくと、日本語の途中で区切れたときに文字化けして署名が合わなくなるため、
+ * Bufferで集めてから最後にまとめて文字にする。
+ */
+const MAX_BODY = 1024 * 1024; // 1MB（LINEのWebhookもフォームも十分収まる）
+function readBody(req, res, cb) {
+  const chunks = [];
+  let size = 0;
+  let over = false;
+  req.on('data', (c) => {
+    if (over) return;
+    size += c.length;
+    if (size > MAX_BODY) {
+      over = true;
+      res.writeHead(413, { Connection: 'close' });
+      res.end('payload too large');
+      req.destroy();
+      return;
+    }
+    chunks.push(c);
+  });
+  req.on('end', () => {
+    if (over) return;
+    cb(Buffer.concat(chunks).toString('utf8'));
+  });
+}
+
+/**
+ * 運営画面のPOSTが、運営画面そのものから来たかを確かめる（CSRF対策）。
+ * Basic認証はブラウザが他サイトからの送信にも自動で付けるため、
+ * 三上様が運営画面を開いたままのブラウザで悪いページを開くと、
+ * 「連携済みの全員に送る」を勝手に押させられてしまう。
+ * ブラウザは他サイトからのフォーム送信に Origin を付けるので、それが自分以外なら断る。
+ * （Origin も Referer も無い = curl等の手動操作は、Basic認証だけで通す）
+ */
+function sameOrigin(req) {
+  const allowed = new Set();
+  try { allowed.add(new URL(PUBLIC_URL).host); } catch {}
+  if (req.headers.host) allowed.add(String(req.headers.host));
+  if (req.headers['x-forwarded-host']) allowed.add(String(req.headers['x-forwarded-host']).split(',')[0].trim());
+  const from = req.headers.origin || req.headers.referer;
+  if (!from) return true;
+  try { return allowed.has(new URL(String(from)).host); } catch { return false; }
+}
 
 function verifySignature(raw, signature) {
   if (!LINE_SECRET) return false;
@@ -709,11 +768,7 @@ function adminAuthed(req) {
   const h = req.headers.authorization || '';
   if (!/^Basic /i.test(h)) return false;
   const [u, p] = Buffer.from(h.slice(6), 'base64').toString('utf8').split(':');
-  const ok = (a, b) => {
-    const x = Buffer.from(String(a)), y = Buffer.from(String(b));
-    return x.length === y.length && crypto.timingSafeEqual(x, y);
-  };
-  return ok(u, ADMIN_USER) && ok(p, ADMIN_PASS);
+  return safeEqual(u, ADMIN_USER) && safeEqual(p, ADMIN_PASS);
 }
 
 function adminChallenge(res) {
@@ -912,9 +967,8 @@ http
         return res.end(JSON.stringify(SETUP.toSpec(row.shop_name, code, st.data || {}), null, 2));
       }
       if (req.method === 'POST') {
-        let raw = '';
-        req.on('data', (c) => (raw += c));
-        req.on('end', async () => {
+        if (!sameOrigin(req)) { res.writeHead(403); return res.end('forbidden'); }
+        readBody(req, res, async (raw) => {
           try {
             const form = parseForm(raw);
             if (url === '/admin/add') return handleAdminAdd(form, res);
@@ -940,9 +994,7 @@ http
         });
       }
       if (req.method === 'POST') {
-        let raw = '';
-        req.on('data', (c) => (raw += c));
-        req.on('end', () => {
+        readBody(req, res, (raw) => {
           handleSetup('POST', code, raw, res).catch((e) => {
             console.error('setup post error', e.message);
             html(res, 500, pageShell('エラー', '<h1>保存できませんでした</h1><p>担当までご連絡ください。</p>'));
@@ -962,9 +1014,7 @@ http
       });
     }
 
-    let raw = '';
-    req.on('data', (c) => (raw += c));
-    req.on('end', async () => {
+    readBody(req, res, async (raw) => {
       try {
         // LINE Webhook
         if (req.method === 'POST' && url === `/webhook/${WEBHOOK_PATH}`) {
@@ -983,18 +1033,21 @@ http
 
         // 認証が要るAPI
         const key = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-        if (!NOTIFY_API_KEY || key !== NOTIFY_API_KEY) {
+        if (!NOTIFY_API_KEY || !safeEqual(key, NOTIFY_API_KEY)) {
           res.writeHead(401);
           return res.end('unauthorized');
         }
         const body = raw ? JSON.parse(raw) : {};
-        if (req.method === 'POST' && url === '/notify') return handleNotify(body, res);
+        // await を付ける: 付けないと送信中のエラー（LINEへの通信失敗など）がこのcatchを素通りし、
+        // 未処理のエラーでサーバーごと落ちる
+        if (req.method === 'POST' && url === '/notify') return await handleNotify(body, res);
         if (url === '/recipients') return handleRecipients(req.method, body, res);
         res.writeHead(404);
         res.end();
       } catch (e) {
         console.error('handler error', e.message);
-        json(res, 500, { error: 'internal' });
+        // Webhookは先に200を返しているので、二重に返事を書いて落ちないようにする
+        if (!res.headersSent) json(res, 500, { error: 'internal' });
       }
     });
   })
