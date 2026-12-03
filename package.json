@@ -4,8 +4,12 @@
   "private": true,
   "type": "commonjs",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.16.0",
     "better-sqlite3": "^11.5.0",
     "qrcode": "^1.5.4"
   }
