@@ -33,6 +33,14 @@
  *   OWNER_ID         … 運営（三上様）のuserId。登録通知や失敗通知を送る先
  *   ADMIN_USER/PASS  … 運営画面 /admin のBasic認証。未設定なら運営画面は出さない
  *   DB_PATH          … SQLiteの置き場所（既定 /app/data/hub.db）
+ *
+ *   お客様レポート（reports.js・CODE/お客様レポート_仕様.md）:
+ *   ANTHROPIC_API_KEY … 25日の報告の文をAIで整える鍵。未設定ならAIを使わず決まった文で動く
+ *   REPORTS_PAUSED    … 1 で週のお知らせ・25日の知らせ・送信を止める
+ *   AI_MAX_TOKENS     … AI 1件の最大トークン（既定 2000）
+ *   AI_DAILY_LIMIT    … AIを呼ぶ1日の件数の上限（既定 60）
+ *   REPORT_URL_HOSTS  … 報告文に入れてよいURLのドメイン（既定 s-toru.com,moveact.net。サブドメインも可）
+ *   REVIEW_LINK_HOURS / REVIEW_SESSION_HOURS … 確認ページの一度きりリンク／ログインの有効時間（既定 24 / 8）
  */
 const http = require('http');
 const crypto = require('crypto');
@@ -41,6 +49,7 @@ const path = require('path');
 const Database = require('better-sqlite3');
 const QRCode = require('qrcode');
 const SETUP = require('./setup');
+const { createReports } = require('./reports');
 
 const LINE_TOKEN = process.env.LINE_TOKEN || '';
 const LINE_SECRET = process.env.LINE_SECRET || '';
@@ -109,6 +118,7 @@ const html = (res, code, body) => {
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   });
   res.end(body);
 };
@@ -468,11 +478,11 @@ const PAGE_CSS = `
   .foot{text-align:center;font-size:12px;color:#8a969c;margin:22px 0 0}
 `;
 
-function pageShell(title, inner) {
+function pageShell(title, inner, extraCss = '') {
   return `<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>${esc(title)}</title><style>${PAGE_CSS}</style></head>
+<title>${esc(title)}</title><style>${PAGE_CSS}${extraCss}</style></head>
 <body><div class="wrap"><div class="card">${inner}</div>
 <p class="foot">株式会社しっとる</p></div></body></html>`;
 }
@@ -549,28 +559,21 @@ async function handleLinkPage(code, res) {
 }
 
 // ── 送信API：各サービスから叩く ────────────────────────────
-async function handleNotify(body, res) {
-  const { code, service, text, dedupeKey } = body || {};
-  if (!code || !service || !text) return json(res, 400, { error: 'code, service, text は必須です' });
-
+/**
+ * 1通送る（/notify と 25日の報告の確認ページで共通の送り方）。
+ * @returns {Promise<{status:'sent'|'notfound'|'unlinked'|'duplicate'|'failed', row?:object, detail?:string}>}
+ */
+async function deliver({ code, service, text, dedupeKey }) {
   const row = db.prepare('SELECT * FROM recipients WHERE code = ?').get(String(code).toUpperCase());
-  if (!row) return json(res, 404, { error: 'コードが見つかりません' });
-  if (!row.line_user_id) {
-    if (OWNER_ID) {
-      await push(
-        OWNER_ID,
-        `通知を送れませんでした。\nお店: ${row.shop_name}\nサービス: ${service}\n\nまだLINEの連携が済んでいません。連携リンクをお渡しください。\n${linkUrl(row.code)}`
-      );
-    }
-    return json(res, 409, { error: 'まだLINEの連携が済んでいません', shop: row.shop_name, linkUrl: linkUrl(row.code) });
-  }
+  if (!row) return { status: 'notfound' };
+  if (!row.line_user_id) return { status: 'unlinked', row };
 
   if (dedupeKey) {
     try {
       db.prepare('INSERT INTO sends (code, service, dedupe_key, text, created_at) VALUES (?, ?, ?, ?, ?)')
         .run(row.code, service, dedupeKey, text, now());
     } catch {
-      return json(res, 200, { skipped: true, reason: '同じ内容を送信済みです' });
+      return { status: 'duplicate', row };
     }
   }
 
@@ -585,8 +588,52 @@ async function handleNotify(body, res) {
   if (!r.ok && OWNER_ID) {
     await push(OWNER_ID, `通知の送信に失敗しました。\nお店: ${row.shop_name}\nサービス: ${service}\n${r.text.slice(0, 150)}`);
   }
-  return json(res, r.ok ? 200 : 502, { sent: r.ok, shop: row.shop_name });
+  return { status: r.ok ? 'sent' : 'failed', row, detail: r.ok ? null : `LINE ${r.status}` };
 }
+
+async function handleNotify(body, res) {
+  const { code, service, text, dedupeKey } = body || {};
+  if (!code || !service || !text) return json(res, 400, { error: 'code, service, text は必須です' });
+
+  // 週のお知らせ（dedupeKey が "<service>:weekly:<月曜>"）は、REPORTS_PAUSED=1 で止める
+  const stop = REPORTS.checkWeeklyNotify(body);
+  if (stop) return json(res, stop.status, stop.body);
+
+  const out = await deliver({ code, service, text, dedupeKey });
+  if (out.status === 'notfound') return json(res, 404, { error: 'コードが見つかりません' });
+  const row = out.row;
+  if (out.status === 'unlinked') {
+    if (OWNER_ID) {
+      await push(
+        OWNER_ID,
+        `通知を送れませんでした。\nお店: ${row.shop_name}\nサービス: ${service}\n\nまだLINEの連携が済んでいません。連携リンクをお渡しください。\n${linkUrl(row.code)}`
+      );
+    }
+    return json(res, 409, { error: 'まだLINEの連携が済んでいません', shop: row.shop_name, linkUrl: linkUrl(row.code) });
+  }
+  if (out.status === 'duplicate') return json(res, 200, { skipped: true, reason: '同じ内容を送信済みです' });
+  return json(res, out.status === 'sent' ? 200 : 502, { sent: out.status === 'sent', shop: row.shop_name });
+}
+
+// ── お客様レポート（25日の報告・週のページ） ──────────────────
+function createAiClient() {
+  if (!process.env.ANTHROPIC_API_KEY) return null;
+  const Anthropic = require('@anthropic-ai/sdk').default;
+  // 待ちすぎない・やり直しすぎない（1件の原価と時間の歯止め）
+  return new Anthropic({ timeout: 30000, maxRetries: 1 });
+}
+
+const REPORTS = createReports({
+  db,
+  push,
+  deliver,
+  sameOrigin,
+  esc,
+  pageShell,
+  publicUrl: PUBLIC_URL,
+  ownerId: OWNER_ID,
+  aiClient: createAiClient(),
+});
 
 // ── 運営API：宛先の登録・一覧 ─────────────────────────────
 function handleRecipients(method, body, res) {
@@ -883,6 +930,7 @@ function adminPage(notice) {
     <h2>お知らせを送る</h2>
     <div class="warn">ここから送ると、お客様のLINEにそのまま届きます。新刊のお知らせ、公開のご連絡などにお使いください。</div>
     ${sendForm}
+    ${REPORTS.adminSection()}
   </div>
   <p class="foot">株式会社しっとる</p>
 </div></body></html>`;
@@ -939,7 +987,7 @@ function handleAdminAdd(form, res) {
 }
 
 // ── サーバー ──────────────────────────────────────────────
-http
+const server = http
   .createServer((req, res) => {
     const url = (req.url || '').split('?')[0];
 
@@ -973,6 +1021,8 @@ http
             const form = parseForm(raw);
             if (url === '/admin/add') return handleAdminAdd(form, res);
             if (url === '/admin/send') return await handleAdminSend(form, res);
+            const r = await REPORTS.handleAdmin(url, form);
+            if (r) return html(res, r.ok ? 200 : 400, adminPage(`<div class="${r.ok ? 'ok' : 'ng'}">${esc(r.message)}</div>`));
             res.writeHead(404); res.end();
           } catch (e) {
             console.error('admin error', e.message);
@@ -1003,6 +1053,17 @@ http
         return;
       }
       res.writeHead(405); return res.end();
+    }
+
+    // 25日の報告の確認ページ（三上様だけ。LINEで届く一度きりのリンク → 短い間だけのログイン）
+    if (REPORTS.handleReview(req, res, url, readBody)) return;
+
+    // お客様が見る週のレポート（ログインなし。URLは推測できない43文字。止められる）
+    if (req.method === 'GET' && url.startsWith('/r/')) {
+      try { return REPORTS.weekPage(decodeURIComponent(url.slice('/r/'.length)), req, res); } catch (e) {
+        console.error('week page error', e.message);
+        return html(res, 500, pageShell('エラー', '<h1>表示できませんでした</h1>'));
+      }
     }
 
     // お客様が開く連携ページ（認証なし。コードは推測できない文字列にしてある）
@@ -1042,6 +1103,9 @@ http
         // 未処理のエラーでサーバーごと落ちる
         if (req.method === 'POST' && url === '/notify') return await handleNotify(body, res);
         if (url === '/recipients') return handleRecipients(req.method, body, res);
+        if (req.method === 'POST' && url === '/drafts') { const r = REPORTS.createDraft(body); return json(res, r.status, r.body); }
+        if (req.method === 'POST' && url === '/reports') { const r = REPORTS.addWeek(body); return json(res, r.status, r.body); }
+        if (req.method === 'POST' && url === '/reports/disable') { const r = REPORTS.setPageDisabled(body); return json(res, r.status, r.body); }
         res.writeHead(404);
         res.end();
       } catch (e) {
@@ -1050,5 +1114,12 @@ http
         if (!res.headersSent) json(res, 500, { error: 'internal' });
       }
     });
-  })
-  .listen(PORT, () => console.log('しっとる通知ハブ 起動 port=' + PORT + ' db=' + DB_PATH));
+  });
+
+if (require.main === module) {
+  server.listen(PORT, () => console.log('しっとる通知ハブ 起動 port=' + PORT + ' db=' + DB_PATH));
+  // 25〜27日 8:00（日本時間）の知らせ。毎分見て、その日の分を1回だけ動かす
+  setInterval(() => { REPORTS.tick().catch((e) => console.error('reports tick error', e && e.message)); }, 60 * 1000).unref();
+}
+
+module.exports = { server, db, REPORTS, deliver };
