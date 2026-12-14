@@ -591,6 +591,26 @@ async function deliver({ code, service, text, dedupeKey }) {
   return { status: r.ok ? 'sent' : 'failed', row, detail: r.ok ? null : `LINE ${r.status}` };
 }
 
+/** 未連携のお店あての本文を担当へ回す。1通目＝どのお店あてか、2通目＝本文だけ（長押しで転送しやすいように） */
+async function forwardToOwner({ row, service, text, dedupeKey }) {
+  if (!OWNER_ID || /^テスト/.test(String(row.shop_name || ''))) return;
+  if (dedupeKey) {
+    try {
+      db.prepare('INSERT INTO sends (code, service, dedupe_key, text, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(row.code, service, 'owner:' + dedupeKey, text, now());
+    } catch {
+      return; // 同じものは担当へも二度回さない
+    }
+  }
+  await lineApi('/v2/bot/message/push', 'POST', {
+    to: OWNER_ID,
+    messages: [
+      { type: 'text', text: `${row.shop_name} 様あて（${service}）\nこのお店はLINE未連携のため、下の文をそのまま転送してください。` },
+      { type: 'text', text: String(text).slice(0, 4900) },
+    ],
+  });
+}
+
 async function handleNotify(body, res) {
   const { code, service, text, dedupeKey } = body || {};
   if (!code || !service || !text) return json(res, 400, { error: 'code, service, text は必須です' });
@@ -603,12 +623,9 @@ async function handleNotify(body, res) {
   if (out.status === 'notfound') return json(res, 404, { error: 'コードが見つかりません' });
   const row = out.row;
   if (out.status === 'unlinked') {
-    if (OWNER_ID) {
-      await push(
-        OWNER_ID,
-        `通知を送れませんでした。\nお店: ${row.shop_name}\nサービス: ${service}\n\nまだLINEの連携が済んでいません。連携リンクをお渡しください。\n${linkUrl(row.code)}`
-      );
-    }
+    // 未連携のお店は「送れませんでした」の知らせは出さず、届けるはずだった本文だけを担当へ回す。
+    // 担当がそのままお客様へ転送する（2026-12-14 三上様の指示）。テスト用のお店は回さない。
+    await forwardToOwner({ row, service, text, dedupeKey });
     return json(res, 409, { error: 'まだLINEの連携が済んでいません', shop: row.shop_name, linkUrl: linkUrl(row.code) });
   }
   if (out.status === 'duplicate') return json(res, 200, { skipped: true, reason: '同じ内容を送信済みです' });
